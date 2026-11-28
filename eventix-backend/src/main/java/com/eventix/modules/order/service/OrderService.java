@@ -55,86 +55,111 @@ public class OrderService {
             throw new AppException(ErrorCode.FORBIDDEN, "Bạn chưa qua phòng chờ hoặc token đã hết hạn");
         }
 
-        // Chốt chặn 1: Kiểm tra xem User có đang giữ đơn nào chưa thanh toán không
-        if (orderRepository.existsByUserIdAndStatus(userId, OrderStatus.PENDING)) {
-            throw new AppException(ErrorCode.USER_HAS_PENDING_ORDER);
+        // CHỐT CHẶN 0: DÙNG DISTRIBUTED LOCK THEO USER ĐỂ CHỐNG SPAM MỞ NHIỀU TAB/THIẾT BỊ CÙNG LÚC
+        String userLockKey = "lock:user:booking:" + userId + ":" + request.getEventId();
+        RLock userLock = redissonClient.getLock(userLockKey);
+
+        try {
+            boolean acquired = userLock.tryLock(3, 5, TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new AppException(ErrorCode.OPTIMISTIC_LOCK_CONFLICT, "Hệ thống đang xử lý yêu cầu giữ chỗ khác của bạn, vui lòng đợi");
+            }
+
+            // Chốt chặn 1: Kiểm tra xem User có đang giữ đơn nào chưa thanh toán không
+            if (orderRepository.existsByUserIdAndStatus(userId, OrderStatus.PENDING)) {
+                throw new AppException(ErrorCode.USER_HAS_PENDING_ORDER);
+            }
+
+            Event event = eventRepository.findById(request.getEventId())
+                    .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "Không tìm thấy sự kiện"));
+
+            Zone zone = zoneRepository.findById(request.getZoneId())
+                    .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "Không tìm thấy phân khu vé"));
+
+            if (!zone.getEvent().getId().equals(event.getId())) {
+                throw new AppException(ErrorCode.INVALID_REQUEST, "Phân khu không thuộc sự kiện này");
+            }
+
+            // Chốt chặn 2: Giới hạn số lượng vé tối đa được mua mỗi user
+            int userTotalBoughtOrHeld = orderRepository.sumQuantityByUserIdAndEventId(userId, event.getId());
+            if (userTotalBoughtOrHeld + request.getQuantity() > event.getMaxTicketsPerUser()) {
+                throw new AppException(ErrorCode.TICKET_LIMIT_EXCEEDED);
+            }
+
+            // CHỐT CHẶN 3: SỬ DỤNG REDIS LUA SCRIPT ĐỂ TRỪ KHO NGUYÊN TỬ (ATOMIC STOCK DECREMENT)
+            String stockKey = STOCK_KEY_PREFIX + zone.getId();
+            DefaultRedisScript<Long> luaScript = new DefaultRedisScript<>();
+            luaScript.setLocation(new ClassPathResource("scripts/decrement_stock.lua"));
+            luaScript.setResultType(Long.class);
+
+            Long stockResult = redisTemplate.execute(luaScript, Collections.singletonList(stockKey), request.getQuantity());
+
+            if (stockResult == null || stockResult == -1) {
+                throw new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "Lỗi hệ thống kho vé");
+            }
+            if (stockResult == -2) {
+                throw new AppException(ErrorCode.ZONE_SOLD_OUT);
+            }
+
+            Order savedOrder;
+            try {
+                // Nếu trừ kho Redis thành công, tiến hành tạo Order trong PostgreSQL
+                String orderCode = "ORD-" + System.currentTimeMillis() + "-"
+                        + UUID.randomUUID().toString().substring(0, 4).toUpperCase();
+                BigDecimal totalAmount = zone.getPrice().multiply(BigDecimal.valueOf(request.getQuantity()));
+                Instant expiresAt = Instant.now().plusSeconds(600); // Giữ vé trong 10 phút
+
+                Order order = Order.builder()
+                        .orderCode(orderCode)
+                        .userId(userId)
+                        .eventId(event.getId())
+                        .zoneId(zone.getId())
+                        .quantity(request.getQuantity())
+                        .totalAmount(totalAmount)
+                        .status(OrderStatus.PENDING)
+                        .expiresAt(expiresAt)
+                        .version(0)
+                        .build();
+
+                savedOrder = orderRepository.save(order);
+            } catch (Exception dbEx) {
+                // COMPENSATING TRANSACTION: Hoàn trả lại kho Redis nếu lưu DB thất bại để tránh mất vé vĩnh viễn
+                log.error("❌ Lưu đơn hàng PostgreSQL thất bại cho User [{}], thực hiện hoàn kho Redis khẩn cấp", userId, dbEx);
+                redisTemplate.opsForValue().increment(stockKey, request.getQuantity());
+                throw new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "Không thể khởi tạo đơn hàng, kho vé đã được hoàn lại");
+            }
+
+            // Lưu Redis Key để tracking thời hạn 10 phút hết hạn
+            String orderHoldKey = "order:hold:" + savedOrder.getId();
+            redisTemplate.opsForValue().set(orderHoldKey, savedOrder.getId(), 10, TimeUnit.MINUTES);
+
+            // BẮN TIN NHẮN DELAYED VÀO RABBITMQ (10 PHÚT = 600,000 ms)
+            OrderTimeoutMessage timeoutMessage = OrderTimeoutMessage.builder()
+                    .orderId(savedOrder.getId())
+                    .build();
+
+            rabbitTemplate.convertAndSend(
+                    RabbitMQConfig.ORDER_DELAY_EXCHANGE,
+                    RabbitMQConfig.ORDER_RELEASE_ROUTING_KEY,
+                    timeoutMessage,
+                    message -> {
+                        // Header x-delay dùng cho rabbitmq-delayed-message-exchange plugin (tính theo miligiây)
+                        message.getMessageProperties().setHeader("x-delay", 10 * 60 * 1000);
+                        return message;
+                    });
+
+            log.info("🔥 GIỮ VÉ THÀNH CÔNG: User [{}] giữ {} vé phân khu [{}]. Đã lên lịch tự động hủy sau 10 phút.",
+                    userId, request.getQuantity(), zone.getName());
+
+            return mapToResponse(savedOrder);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "Lỗi luồng xử lý khóa đặt vé");
+        } finally {
+            if (userLock.isHeldByCurrentThread()) {
+                userLock.unlock();
+            }
         }
-
-        Event event = eventRepository.findById(request.getEventId())
-                .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "Không tìm thấy sự kiện"));
-
-        Zone zone = zoneRepository.findById(request.getZoneId())
-                .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "Không tìm thấy phân khu vé"));
-
-        if (!zone.getEvent().getId().equals(event.getId())) {
-            throw new AppException(ErrorCode.INVALID_REQUEST, "Phân khu không thuộc sự kiện này");
-        }
-
-        // Chốt chặn 2: Giới hạn số lượng vé tối đa được mua mỗi user
-        int userTotalBoughtOrHeld = orderRepository.sumQuantityByUserIdAndEventId(userId, event.getId());
-        if (userTotalBoughtOrHeld + request.getQuantity() > event.getMaxTicketsPerUser()) {
-            throw new AppException(ErrorCode.TICKET_LIMIT_EXCEEDED);
-        }
-
-        // CHỐT CHẶN 3: SỬ DỤNG REDIS LUA SCRIPT ĐỂ TRỪ KHO NGUYÊN TỬ (ATOMIC STOCK
-        // DECREMENT)
-        String stockKey = STOCK_KEY_PREFIX + zone.getId();
-        DefaultRedisScript<Long> luaScript = new DefaultRedisScript<>();
-        luaScript.setLocation(new ClassPathResource("scripts/decrement_stock.lua"));
-        luaScript.setResultType(Long.class);
-
-        Long stockResult = redisTemplate.execute(luaScript, Collections.singletonList(stockKey), request.getQuantity());
-
-        if (stockResult == null || stockResult == -1) {
-            throw new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "Lỗi hệ thống kho vé");
-        }
-        if (stockResult == -2) {
-            throw new AppException(ErrorCode.ZONE_SOLD_OUT);
-        }
-
-        // Nếu trừ kho Redis thành công, tiến hành tạo Order trong PostgreSQL
-        String orderCode = "ORD-" + System.currentTimeMillis() + "-"
-                + UUID.randomUUID().toString().substring(0, 4).toUpperCase();
-        BigDecimal totalAmount = zone.getPrice().multiply(BigDecimal.valueOf(request.getQuantity()));
-        Instant expiresAt = Instant.now().plusSeconds(600); // Giữ vé trong 10 phút
-
-        Order order = Order.builder()
-                .orderCode(orderCode)
-                .userId(userId)
-                .eventId(event.getId())
-                .zoneId(zone.getId())
-                .quantity(request.getQuantity())
-                .totalAmount(totalAmount)
-                .status(OrderStatus.PENDING)
-                .expiresAt(expiresAt)
-                .version(0)
-                .build();
-
-        Order savedOrder = orderRepository.save(order);
-
-        // Lưu Redis Key để tracking thời hạn 10 phút hết hạn
-        String orderHoldKey = "order:hold:" + savedOrder.getId();
-        redisTemplate.opsForValue().set(orderHoldKey, savedOrder.getId(), 10, TimeUnit.MINUTES);
-
-        // BẮN TIN NHẮN DELAYED VÀO RABBITMQ (10 PHÚT = 600,000 ms)
-        OrderTimeoutMessage timeoutMessage = OrderTimeoutMessage.builder()
-                .orderId(savedOrder.getId())
-                .build();
-
-        rabbitTemplate.convertAndSend(
-                RabbitMQConfig.ORDER_DELAY_EXCHANGE,
-                RabbitMQConfig.ORDER_RELEASE_ROUTING_KEY,
-                timeoutMessage,
-                message -> {
-                    // Header x-delay dùng cho rabbitmq-delayed-message-exchange plugin (tính theo miligiây)
-                    message.getMessageProperties().setHeader("x-delay", 10 * 60 * 1000);
-                    return message;
-                });
-
-        log.info("🔥 GIỮ VÉ THÀNH CÔNG: User [{}] giữ {} vé phân khu [{}]. Đã lên lịch tự động hủy sau 10 phút.",
-                userId, request.getQuantity(), zone.getName());
-
-        return mapToResponse(savedOrder);
     }
 
     // 2. Nghiệp vụ Hủy đơn hàng (User chủ động hủy hoặc hết 10 phút)
