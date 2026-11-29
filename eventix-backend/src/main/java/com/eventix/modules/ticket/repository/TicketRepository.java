@@ -14,4 +14,6 @@ public interface TicketRepository extends JpaRepository<Ticket, Long> {
     List<Ticket> findByOrderId(Long orderId);
 
     List<Ticket> findByUserId(Long userId);
+
+    boolean existsByOrderId(Long orderId);
 }

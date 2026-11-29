@@ -1,17 +1,23 @@
 package com.eventix.modules.ticket.service;
 
 import com.eventix.config.rabbitmq.RabbitMQConfig;
+import com.eventix.modules.event.repository.ZoneRepository;
 import com.eventix.modules.payment.dto.TicketIssuanceEvent;
 import com.eventix.modules.ticket.entity.Ticket;
 import com.eventix.modules.ticket.entity.TicketStatus;
 import com.eventix.modules.ticket.repository.TicketRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 @Service
 @RequiredArgsConstructor
@@ -19,29 +25,85 @@ import java.util.UUID;
 public class TicketConsumer {
 
     private final TicketRepository ticketRepository;
+    private final ZoneRepository zoneRepository;
+    private final RedisTemplate<String, Object> redisTemplate;
+    private final RedissonClient redissonClient;
 
+    private static final String IDEMPOTENCY_KEY_PREFIX = "idempotency:ticket:order:";
+
+    /**
+     * IDEMPOTENT CONSUMER PATTERN:
+     * Đảm bảo tính nguyên vẹn ngay cả khi RabbitMQ gửi lại message (At-least-once delivery)
+     * hoặc người dùng bị trigger thanh toán trùng lặp.
+     */
     @RabbitListener(queues = RabbitMQConfig.TICKET_ISSUANCE_QUEUE)
     @Transactional
     public void handleTicketIssuance(TicketIssuanceEvent event) {
-        log.info("📥 [RabbitMQ Consumer] Nhận yêu cầu xuất {} vé cho Order [{}]", event.getQuantity(),
-                event.getOrderId());
+        Long orderId = event.getOrderId();
+        log.info("📥 [RabbitMQ Consumer] Nhận yêu cầu xuất {} vé cho Order [{}]", event.getQuantity(), orderId);
 
-        for (int i = 1; i <= event.getQuantity(); i++) {
-            String ticketCode = "TKT-" + event.getEventId() + "-"
-                    + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        // KHÓA PHÂN TÁN CHỐNG MULTI-THREAD TRÊN CÙNG MỘT ORDER KHI XUẤT VÉ
+        String lockKey = "lock:issuance:order:" + orderId;
+        RLock lock = redissonClient.getLock(lockKey);
 
-            Ticket ticket = Ticket.builder()
-                    .ticketCode(ticketCode)
-                    .orderId(event.getOrderId())
-                    .userId(event.getUserId())
-                    .zoneId(event.getZoneId())
-                    .status(TicketStatus.ISSUED)
-                    .seatNumber(null) // Cập nhật số ghế nếu là zone SEATED
-                    .build();
+        try {
+            boolean isLocked = lock.tryLock(5, 15, TimeUnit.SECONDS);
+            if (!isLocked) {
+                log.warn("⚠️ Order [{}] đang được một Consumer khác xử lý xuất vé, bỏ qua để tránh trùng lặp.", orderId);
+                return;
+            }
 
-            ticketRepository.save(ticket);
+            // LỚP KIỂM TRA 1: Redis Idempotency Key (Kiểm tra nhanh trên RAM)
+            String idempotencyKey = IDEMPOTENCY_KEY_PREFIX + orderId;
+            Boolean isFirstProcessing = redisTemplate.opsForValue().setIfAbsent(idempotencyKey, "PROCESSING", Duration.ofHours(24));
+            if (Boolean.FALSE.equals(isFirstProcessing)) {
+                log.warn("🛡️ [Idempotency Hit] Order [{}] đã được xử lý hoặc đang xử lý xuất vé trước đó. Bỏ qua message trùng lặp!", orderId);
+                return;
+            }
+
+            // LỚP KIỂM TRA 2: Database Check (Chốt chặn kiên cố nếu Redis bị restart)
+            if (ticketRepository.existsByOrderId(orderId)) {
+                log.warn("🛡️ [Database Idempotency Hit] Vé của Order [{}] đã tồn tại trong cơ sở dữ liệu. Bỏ qua xuất vé!", orderId);
+                return;
+            }
+
+            // TIẾN HÀNH XUẤT VÉ
+            for (int i = 1; i <= event.getQuantity(); i++) {
+                String ticketCode = "TKT-" + event.getEventId() + "-"
+                        + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+
+                Ticket ticket = Ticket.builder()
+                        .ticketCode(ticketCode)
+                        .orderId(event.getOrderId())
+                        .userId(event.getUserId())
+                        .zoneId(event.getZoneId())
+                        .status(TicketStatus.ISSUED)
+                        .seatNumber(null) // Phân bổ số ghế nếu là SEATED
+                        .build();
+
+                ticketRepository.save(ticket);
+            }
+
+            // ĐỒNG BỘ TRỪ KHO VÉ THỰC TẾ TRONG POSTGRESQL (Sync Persistence DB)
+            int updatedRows = zoneRepository.decrementAvailableCapacity(event.getZoneId(), event.getQuantity());
+            if (updatedRows > 0) {
+                log.info("📊 Đã đồng bộ trừ {} vé trong Database (bảng zones) cho Zone [{}]", event.getQuantity(), event.getZoneId());
+            } else {
+                log.warn("⚠️ Cảnh báo: Không thể trừ availableCapacity trong DB cho Zone [{}] (Có thể đã hết vé)", event.getZoneId());
+            }
+
+            // Đánh dấu hoàn thành trên Redis
+            redisTemplate.opsForValue().set(idempotencyKey, "COMPLETED", Duration.ofHours(24));
+
+            log.info("✅ XUẤT VÉ THÀNH CÔNG: Đã tạo xong {} vé cho đơn hàng [{}]. Chống trùng lặp tuyệt đối.", event.getQuantity(), orderId);
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("Lỗi ngắt luồng khi xử lý xuất vé cho Order [{}]", orderId, e);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
         }
-
-        log.info("✅ XUẤT VÉ THÀNH CÔNG: Đã tạo xong toàn bộ vé cho đơn hàng [{}]", event.getOrderId());
     }
 }
