@@ -1,6 +1,8 @@
 package com.eventix.modules.ticket.service;
 
 import com.eventix.config.rabbitmq.RabbitMQConfig;
+import com.eventix.modules.event.entity.Zone;
+import com.eventix.modules.event.entity.ZoneType;
 import com.eventix.modules.event.repository.ZoneRepository;
 import com.eventix.modules.payment.dto.TicketIssuanceEvent;
 import com.eventix.modules.ticket.entity.Ticket;
@@ -16,6 +18,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -28,6 +31,7 @@ public class TicketConsumer {
     private final ZoneRepository zoneRepository;
     private final RedisTemplate<String, Object> redisTemplate;
     private final RedissonClient redissonClient;
+    private final SeatAllocationService seatAllocationService;
 
     private static final String IDEMPOTENCY_KEY_PREFIX = "idempotency:ticket:order:";
 
@@ -67,35 +71,61 @@ public class TicketConsumer {
                 return;
             }
 
-            // TIẾN HÀNH XUẤT VÉ
-            for (int i = 1; i <= event.getQuantity(); i++) {
-                String ticketCode = "TKT-" + event.getEventId() + "-"
-                        + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+            // KIỂM TRA ZONE & PHÂN BỔ GHẾ NGUYÊN TỬ CHO SEATED ZONE
+            Zone zone = zoneRepository.findById(event.getZoneId()).orElse(null);
+            List<String> allocatedSeats = null;
 
-                Ticket ticket = Ticket.builder()
-                        .ticketCode(ticketCode)
-                        .orderId(event.getOrderId())
-                        .userId(event.getUserId())
-                        .zoneId(event.getZoneId())
-                        .status(TicketStatus.ISSUED)
-                        .seatNumber(null) // Phân bổ số ghế nếu là SEATED
-                        .build();
-
-                ticketRepository.save(ticket);
+            if (zone != null && zone.getZoneType() == ZoneType.SEATED) {
+                allocatedSeats = seatAllocationService.allocateSeats(event.getZoneId(), event.getQuantity());
+                if (allocatedSeats == null || allocatedSeats.size() < event.getQuantity()) {
+                    log.error("❌ Hết ghế hoặc không thể phân bổ {} ghế SEATED cho Zone [{}] - Order [{}]",
+                            event.getQuantity(), event.getZoneId(), orderId);
+                    throw new IllegalStateException("Không đủ ghế khả dụng cho SEATED Zone: " + event.getZoneId());
+                }
+                log.info("🪑 Đã phân bổ ghế thành công bằng Redis Lua Script cho Order [{}]: {}", orderId, allocatedSeats);
             }
 
-            // ĐỒNG BỘ TRỪ KHO VÉ THỰC TẾ TRONG POSTGRESQL (Sync Persistence DB)
-            int updatedRows = zoneRepository.decrementAvailableCapacity(event.getZoneId(), event.getQuantity());
-            if (updatedRows > 0) {
-                log.info("📊 Đã đồng bộ trừ {} vé trong Database (bảng zones) cho Zone [{}]", event.getQuantity(), event.getZoneId());
-            } else {
-                log.warn("⚠️ Cảnh báo: Không thể trừ availableCapacity trong DB cho Zone [{}] (Có thể đã hết vé)", event.getZoneId());
+            try {
+                // TIẾN HÀNH XUẤT VÉ
+                for (int i = 0; i < event.getQuantity(); i++) {
+                    String ticketCode = "TKT-" + event.getEventId() + "-"
+                            + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+
+                    String seatNumber = (allocatedSeats != null && i < allocatedSeats.size())
+                            ? allocatedSeats.get(i)
+                            : null;
+
+                    Ticket ticket = Ticket.builder()
+                            .ticketCode(ticketCode)
+                            .orderId(event.getOrderId())
+                            .userId(event.getUserId())
+                            .zoneId(event.getZoneId())
+                            .status(TicketStatus.ISSUED)
+                            .seatNumber(seatNumber)
+                            .build();
+
+                    ticketRepository.save(ticket);
+                }
+
+                // ĐỒNG BỘ TRỪ KHO VÉ THỰC TẾ TRONG POSTGRESQL (Sync Persistence DB)
+                int updatedRows = zoneRepository.decrementAvailableCapacity(event.getZoneId(), event.getQuantity());
+                if (updatedRows > 0) {
+                    log.info("📊 Đã đồng bộ trừ {} vé trong Database (bảng zones) cho Zone [{}]", event.getQuantity(), event.getZoneId());
+                } else {
+                    log.warn("⚠️ Cảnh báo: Không thể trừ availableCapacity trong DB cho Zone [{}] (Có thể đã hết vé)", event.getZoneId());
+                }
+
+                // Đánh dấu hoàn thành trên Redis
+                redisTemplate.opsForValue().set(idempotencyKey, "COMPLETED", Duration.ofHours(24));
+
+                log.info("✅ XUẤT VÉ THÀNH CÔNG: Đã tạo xong {} vé cho đơn hàng [{}]. Chống trùng lặp tuyệt đối.", event.getQuantity(), orderId);
+            } catch (Exception ex) {
+                // Nếu quá trình lưu vé DB hoặc trừ kho bị lỗi, rollback lại ghế vào Redis List
+                if (allocatedSeats != null && !allocatedSeats.isEmpty()) {
+                    seatAllocationService.rollbackSeats(event.getZoneId(), allocatedSeats);
+                }
+                throw ex;
             }
-
-            // Đánh dấu hoàn thành trên Redis
-            redisTemplate.opsForValue().set(idempotencyKey, "COMPLETED", Duration.ofHours(24));
-
-            log.info("✅ XUẤT VÉ THÀNH CÔNG: Đã tạo xong {} vé cho đơn hàng [{}]. Chống trùng lặp tuyệt đối.", event.getQuantity(), orderId);
 
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

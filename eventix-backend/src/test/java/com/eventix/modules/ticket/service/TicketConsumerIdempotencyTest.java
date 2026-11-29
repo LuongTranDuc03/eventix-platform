@@ -42,6 +42,9 @@ class TicketConsumerIdempotencyTest {
     @Mock
     private RLock lock;
 
+    @Mock
+    private SeatAllocationService seatAllocationService;
+
     private TicketConsumer ticketConsumer;
 
     @BeforeEach
@@ -50,7 +53,7 @@ class TicketConsumerIdempotencyTest {
         lenient().when(lock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
         lenient().when(redisTemplate.opsForValue()).thenReturn(valueOperations);
 
-        ticketConsumer = new TicketConsumer(ticketRepository, zoneRepository, redisTemplate, redissonClient);
+        ticketConsumer = new TicketConsumer(ticketRepository, zoneRepository, redisTemplate, redissonClient, seatAllocationService);
     }
 
     @Test
