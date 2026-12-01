@@ -20,6 +20,7 @@ public class GlobalExceptionHandler {
         ApiResponse<Void> response = ApiResponse.<Void>builder()
                 .success(false)
                 .code(errorCode.getCode())
+                .errorCode(errorCode.name())
                 .message(ex.getMessage() != null ? ex.getMessage() : errorCode.getMessage())
                 .build();
         return ResponseEntity.status(errorCode.getHttpStatus()).body(response);
