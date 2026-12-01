@@ -69,6 +69,10 @@ public class GateCheckinService {
             throw new AppException(ErrorCode.FORBIDDEN, "Vé này đã bị thu hồi hoặc hủy bỏ");
         }
 
+        if (ticket.getStatus() == TicketStatus.TRANSFERRING) {
+            throw new AppException(ErrorCode.FORBIDDEN, "Vé này đang trong quá trình chuyển nhượng và tạm khóa check-in");
+        }
+
         // Chốt chặn 2: Đổi trạng thái vé sang CHECKED_IN
         ticket.setStatus(TicketStatus.CHECKED_IN);
         ticket.setCheckedInAt(Instant.now());
