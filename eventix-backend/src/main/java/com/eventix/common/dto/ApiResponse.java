@@ -19,6 +19,7 @@ public class ApiResponse<T> {
     private boolean success = true;
 
     private int code;
+    private String errorCode;
     private String message;
     private T data;
 
