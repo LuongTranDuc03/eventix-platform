@@ -1,7 +1,7 @@
 package com.eventix.modules.ticket.controller;
 
 import com.eventix.common.dto.ApiResponse;
-import com.eventix.config.security.JwtTokenProvider;
+import com.eventix.config.security.SecurityUtils;
 import com.eventix.modules.event.entity.Event;
 import com.eventix.modules.event.entity.Zone;
 import com.eventix.modules.event.repository.EventRepository;
@@ -9,10 +9,14 @@ import com.eventix.modules.event.repository.ZoneRepository;
 import com.eventix.modules.order.entity.Order;
 import com.eventix.modules.order.repository.OrderRepository;
 import com.eventix.modules.ticket.dto.TicketResponse;
+import com.eventix.modules.ticket.dto.TicketTransferResponse;
+import com.eventix.modules.ticket.dto.TransferTicketRequest;
 import com.eventix.modules.ticket.entity.Ticket;
 import com.eventix.modules.ticket.repository.TicketRepository;
 import com.eventix.modules.ticket.service.GateCheckinService;
+import com.eventix.modules.ticket.service.TicketTransferService;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
@@ -27,11 +31,12 @@ import java.util.stream.Collectors;
 public class TicketController {
 
     private final GateCheckinService gateCheckinService;
+    private final TicketTransferService ticketTransferService;
     private final TicketRepository ticketRepository;
     private final OrderRepository orderRepository;
     private final ZoneRepository zoneRepository;
     private final EventRepository eventRepository;
-    private final JwtTokenProvider jwtTokenProvider;
+    private final SecurityUtils securityUtils;
 
     // 1. API cho Nhân viên cổng quét vé (Check-in)
     @PostMapping("/scan")
@@ -93,8 +98,18 @@ public class TicketController {
         return ApiResponse.ok("Lấy danh sách vé thành công", responses);
     }
 
+    // 3. Bước 2 luồng chuyển vé: Chủ vé gửi yêu cầu chuyển nhượng vé cho tài khoản đã đăng ký
+    @PostMapping("/{ticketId}/transfer")
+    public ApiResponse<TicketTransferResponse> transferTicket(
+            @PathVariable Long ticketId,
+            @Valid @RequestBody TransferTicketRequest request,
+            HttpServletRequest httpRequest) {
+        Long userId = extractUserId(httpRequest);
+        TicketTransferResponse result = ticketTransferService.initiateTransfer(userId, ticketId, request);
+        return ApiResponse.ok("Đã gửi yêu cầu chuyển vé, đang chờ người nhận xác nhận", result);
+    }
+
     private Long extractUserId(HttpServletRequest request) {
-        String token = request.getHeader("Authorization").substring(7);
-        return jwtTokenProvider.extractClaims(token).get("userId", Long.class);
+        return securityUtils.extractCurrentUserId(request);
     }
 }
