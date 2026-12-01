@@ -24,6 +24,18 @@ public enum ErrorCode {
     OPTIMISTIC_LOCK_CONFLICT(40904, "Hệ thống đang bận xử lý giao dịch song song, vui lòng thử lại",
             HttpStatus.CONFLICT),
 
+    // Ticket Transfer Errors
+    RECIPIENT_NOT_FOUND(40402,
+            "Email/SĐT này chưa đăng ký tài khoản trên hệ thống. Vui lòng nhờ bạn của bạn tạo tài khoản trước khi chuyển vé.",
+            HttpStatus.NOT_FOUND),
+    SELF_TRANSFER_NOT_ALLOWED(40005, "Không thể tự chuyển vé cho chính mình", HttpStatus.BAD_REQUEST),
+    RECIPIENT_INACTIVE(40006, "Tài khoản người nhận hiện không khả dụng để nhận vé", HttpStatus.BAD_REQUEST),
+    TICKET_NOT_TRANSFERABLE(40007, "Vé ở trạng thái hiện tại không thể chuyển nhượng", HttpStatus.BAD_REQUEST),
+    TICKET_ALREADY_TRANSFERRING(40905, "Vé này đang trong quá trình chuyển nhượng chờ xác nhận", HttpStatus.CONFLICT),
+    TRANSFER_ALREADY_PROCESSED(40906, "Yêu cầu chuyển vé này đã được xử lý trước đó", HttpStatus.CONFLICT),
+    TRANSFER_EXPIRED(41002, "Yêu cầu chuyển vé đã hết hạn", HttpStatus.GONE),
+    RATE_LIMIT_EXCEEDED(42901, "Bạn thao tác quá nhanh, vui lòng thử lại sau ít phút", HttpStatus.TOO_MANY_REQUESTS),
+
     // 5xx Server Errors
     INTERNAL_SERVER_ERROR(50001, "Lỗi máy chủ nội bộ", HttpStatus.INTERNAL_SERVER_ERROR);
 
