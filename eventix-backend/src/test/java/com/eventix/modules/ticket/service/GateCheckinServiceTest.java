@@ -104,4 +104,24 @@ class GateCheckinServiceTest {
         verify(ticketRepository, never()).save(any(Ticket.class));
         verify(lock).unlock();
     }
+
+    @Test
+    @DisplayName("Vé đang chuyển nhượng (TRANSFERRING) -> Ném ngoại lệ FORBIDDEN không cho check-in")
+    void scanTicket_Transferring_ThrowsException() throws InterruptedException {
+        when(lock.tryLock(anyLong(), anyLong(), eq(TimeUnit.SECONDS))).thenReturn(true);
+        when(lock.isHeldByCurrentThread()).thenReturn(true);
+
+        Ticket ticket = new Ticket();
+        ticket.setTicketCode(ticketCode);
+        ticket.setStatus(TicketStatus.TRANSFERRING);
+
+        when(ticketRepository.findByTicketCode(ticketCode)).thenReturn(Optional.of(ticket));
+
+        assertThatThrownBy(() -> gateCheckinService.scanTicket(ticketCode, staffId))
+                .isInstanceOf(AppException.class)
+                .hasFieldOrPropertyWithValue("errorCode", ErrorCode.FORBIDDEN);
+
+        verify(ticketRepository, never()).save(any(Ticket.class));
+        verify(lock).unlock();
+    }
 }
