@@ -3,6 +3,7 @@ package com.eventix.modules.order.service;
 import com.eventix.common.exception.AppException;
 import com.eventix.common.exception.ErrorCode;
 import com.eventix.modules.event.entity.Event;
+import com.eventix.modules.event.entity.EventStatus;
 import com.eventix.modules.event.entity.Zone;
 import com.eventix.modules.event.repository.EventRepository;
 import com.eventix.modules.event.repository.ZoneRepository;
@@ -27,6 +28,8 @@ import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.script.RedisScript;
 
 import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -74,6 +77,9 @@ class OrderServiceTest {
 
         event = Event.builder()
                 .id(1L)
+                .status(EventStatus.PUBLISHED)
+                .salesStartTime(Instant.now().minus(1, ChronoUnit.HOURS))
+                .salesEndTime(Instant.now().plus(1, ChronoUnit.DAYS))
                 .maxTicketsPerUser(4)
                 .build();
 
@@ -129,6 +135,55 @@ class OrderServiceTest {
                 .hasFieldOrPropertyWithValue("errorCode", ErrorCode.ZONE_SOLD_OUT);
 
         verify(waitingRoomService, never()).consumePassToken(anyLong(), anyLong());
+        verify(lock).unlock();
+    }
+
+    @Test
+    @DisplayName("Sự kiện chưa PUBLISHED (DRAFT) -> Chặn INVALID_REQUEST và không trừ kho Redis")
+    void holdTickets_EventNotPublished_ThrowsInvalidRequest() {
+        event.setStatus(EventStatus.DRAFT);
+        when(waitingRoomService.validatePassToken(1L, 5L, "valid-pass-token")).thenReturn(true);
+        when(orderRepository.existsByUserIdAndStatus(5L, OrderStatus.PENDING)).thenReturn(false);
+        when(eventRepository.findById(1L)).thenReturn(Optional.of(event));
+
+        assertThatThrownBy(() -> orderService.holdTickets(5L, request))
+                .isInstanceOf(AppException.class)
+                .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_REQUEST);
+
+        verify(redisTemplate, never()).execute(any(RedisScript.class), anyList(), any());
+        verify(waitingRoomService, never()).consumePassToken(anyLong(), anyLong());
+        verify(lock).unlock();
+    }
+
+    @Test
+    @DisplayName("Chưa tới salesStartTime -> Chặn INVALID_REQUEST và không trừ kho Redis")
+    void holdTickets_BeforeSalesStartTime_ThrowsInvalidRequest() {
+        event.setSalesStartTime(Instant.now().plus(2, ChronoUnit.HOURS));
+        when(waitingRoomService.validatePassToken(1L, 5L, "valid-pass-token")).thenReturn(true);
+        when(orderRepository.existsByUserIdAndStatus(5L, OrderStatus.PENDING)).thenReturn(false);
+        when(eventRepository.findById(1L)).thenReturn(Optional.of(event));
+
+        assertThatThrownBy(() -> orderService.holdTickets(5L, request))
+                .isInstanceOf(AppException.class)
+                .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_REQUEST);
+
+        verify(redisTemplate, never()).execute(any(RedisScript.class), anyList(), any());
+        verify(lock).unlock();
+    }
+
+    @Test
+    @DisplayName("Đã quá salesEndTime -> Chặn INVALID_REQUEST và không trừ kho Redis")
+    void holdTickets_AfterSalesEndTime_ThrowsInvalidRequest() {
+        event.setSalesEndTime(Instant.now().minus(1, ChronoUnit.MINUTES));
+        when(waitingRoomService.validatePassToken(1L, 5L, "valid-pass-token")).thenReturn(true);
+        when(orderRepository.existsByUserIdAndStatus(5L, OrderStatus.PENDING)).thenReturn(false);
+        when(eventRepository.findById(1L)).thenReturn(Optional.of(event));
+
+        assertThatThrownBy(() -> orderService.holdTickets(5L, request))
+                .isInstanceOf(AppException.class)
+                .hasFieldOrPropertyWithValue("errorCode", ErrorCode.INVALID_REQUEST);
+
+        verify(redisTemplate, never()).execute(any(RedisScript.class), anyList(), any());
         verify(lock).unlock();
     }
 }
