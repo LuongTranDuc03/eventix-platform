@@ -3,6 +3,7 @@ package com.eventix.modules.order.service;
 import com.eventix.common.exception.AppException;
 import com.eventix.common.exception.ErrorCode;
 import com.eventix.modules.event.entity.Event;
+import com.eventix.modules.event.entity.EventStatus;
 import com.eventix.modules.event.entity.Zone;
 import com.eventix.modules.event.repository.EventRepository;
 import com.eventix.modules.event.repository.ZoneRepository;
@@ -55,14 +56,16 @@ public class OrderService {
             throw new AppException(ErrorCode.FORBIDDEN, "Bạn chưa qua phòng chờ hoặc token đã hết hạn");
         }
 
-        // CHỐT CHẶN 0: DÙNG DISTRIBUTED LOCK THEO USER ĐỂ CHỐNG SPAM MỞ NHIỀU TAB/THIẾT BỊ CÙNG LÚC
+        // CHỐT CHẶN 0: DÙNG DISTRIBUTED LOCK THEO USER ĐỂ CHỐNG SPAM MỞ NHIỀU TAB/THIẾT
+        // BỊ CÙNG LÚC
         String userLockKey = "lock:user:booking:" + userId + ":" + request.getEventId();
         RLock userLock = redissonClient.getLock(userLockKey);
 
         try {
             boolean acquired = userLock.tryLock(3, 5, TimeUnit.SECONDS);
             if (!acquired) {
-                throw new AppException(ErrorCode.OPTIMISTIC_LOCK_CONFLICT, "Hệ thống đang xử lý yêu cầu giữ chỗ khác của bạn, vui lòng đợi");
+                throw new AppException(ErrorCode.OPTIMISTIC_LOCK_CONFLICT,
+                        "Hệ thống đang xử lý yêu cầu giữ chỗ khác của bạn, vui lòng đợi");
             }
 
             // Chốt chặn 1: Kiểm tra xem User có đang giữ đơn nào chưa thanh toán không
@@ -72,6 +75,19 @@ public class OrderService {
 
             Event event = eventRepository.findById(request.getEventId())
                     .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "Không tìm thấy sự kiện"));
+
+            // Chốt chặn trạng thái & khung giờ mở bán của sự kiện
+            if (event.getStatus() != EventStatus.PUBLISHED) {
+                throw new AppException(ErrorCode.INVALID_REQUEST, "Sự kiện hiện chưa mở bán hoặc đã ngừng phát hành");
+            }
+
+            Instant now = Instant.now();
+            if (event.getSalesStartTime() != null && now.isBefore(event.getSalesStartTime())) {
+                throw new AppException(ErrorCode.INVALID_REQUEST, "Sự kiện chưa đến thời gian mở bán vé");
+            }
+            if (event.getSalesEndTime() != null && now.isAfter(event.getSalesEndTime())) {
+                throw new AppException(ErrorCode.INVALID_REQUEST, "Sự kiện đã hết thời gian mở bán vé");
+            }
 
             Zone zone = zoneRepository.findById(request.getZoneId())
                     .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "Không tìm thấy phân khu vé"));
@@ -86,13 +102,15 @@ public class OrderService {
                 throw new AppException(ErrorCode.TICKET_LIMIT_EXCEEDED);
             }
 
-            // CHỐT CHẶN 3: SỬ DỤNG REDIS LUA SCRIPT ĐỂ TRỪ KHO NGUYÊN TỬ (ATOMIC STOCK DECREMENT)
+            // CHỐT CHẶN 3: SỬ DỤNG REDIS LUA SCRIPT ĐỂ TRỪ KHO NGUYÊN TỬ (ATOMIC STOCK
+            // DECREMENT)
             String stockKey = STOCK_KEY_PREFIX + zone.getId();
             DefaultRedisScript<Long> luaScript = new DefaultRedisScript<>();
             luaScript.setLocation(new ClassPathResource("scripts/decrement_stock.lua"));
             luaScript.setResultType(Long.class);
 
-            Long stockResult = redisTemplate.execute(luaScript, Collections.singletonList(stockKey), request.getQuantity());
+            Long stockResult = redisTemplate.execute(luaScript, Collections.singletonList(stockKey),
+                    request.getQuantity());
 
             if (stockResult == null || stockResult == -1) {
                 throw new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "Lỗi hệ thống kho vé");
@@ -123,10 +141,13 @@ public class OrderService {
 
                 savedOrder = orderRepository.save(order);
             } catch (Exception dbEx) {
-                // COMPENSATING TRANSACTION: Hoàn trả lại kho Redis nếu lưu DB thất bại để tránh mất vé vĩnh viễn
-                log.error("❌ Lưu đơn hàng PostgreSQL thất bại cho User [{}], thực hiện hoàn kho Redis khẩn cấp", userId, dbEx);
+                // COMPENSATING TRANSACTION: Hoàn trả lại kho Redis nếu lưu DB thất bại để tránh
+                // mất vé vĩnh viễn
+                log.error("❌ Lưu đơn hàng PostgreSQL thất bại cho User [{}], thực hiện hoàn kho Redis khẩn cấp", userId,
+                        dbEx);
                 redisTemplate.opsForValue().increment(stockKey, request.getQuantity());
-                throw new AppException(ErrorCode.INTERNAL_SERVER_ERROR, "Không thể khởi tạo đơn hàng, kho vé đã được hoàn lại");
+                throw new AppException(ErrorCode.INTERNAL_SERVER_ERROR,
+                        "Không thể khởi tạo đơn hàng, kho vé đã được hoàn lại");
             }
 
             // Lưu Redis Key để tracking thời hạn 10 phút hết hạn
@@ -146,7 +167,8 @@ public class OrderService {
                     RabbitMQConfig.ORDER_RELEASE_ROUTING_KEY,
                     timeoutMessage,
                     message -> {
-                        // Header x-delay dùng cho rabbitmq-delayed-message-exchange plugin (tính theo miligiây)
+                        // Header x-delay dùng cho rabbitmq-delayed-message-exchange plugin (tính theo
+                        // miligiây)
                         message.getMessageProperties().setHeader("x-delay", 10 * 60 * 1000);
                         return message;
                     });
