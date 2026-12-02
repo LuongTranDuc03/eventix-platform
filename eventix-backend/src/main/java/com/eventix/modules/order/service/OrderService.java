@@ -133,6 +133,9 @@ public class OrderService {
             String orderHoldKey = "order:hold:" + savedOrder.getId();
             redisTemplate.opsForValue().set(orderHoldKey, savedOrder.getId(), 10, TimeUnit.MINUTES);
 
+            // Tiêu hủy passToken sau khi giữ vé thành công (one-time use)
+            waitingRoomService.consumePassToken(request.getEventId(), userId);
+
             // BẮN TIN NHẮN DELAYED VÀO RABBITMQ (10 PHÚT = 600,000 ms)
             OrderTimeoutMessage timeoutMessage = OrderTimeoutMessage.builder()
                     .orderId(savedOrder.getId())
