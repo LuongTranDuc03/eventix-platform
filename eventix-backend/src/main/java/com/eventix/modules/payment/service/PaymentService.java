@@ -30,22 +30,28 @@ public class PaymentService {
     private final RedissonClient redissonClient;
 
     @Transactional
-    public void simulatePaymentSuccess(Long orderId) {
+    public void simulatePaymentSuccess(Long userId, Long orderId) {
         String lockKey = "lock:order:" + orderId;
         RLock lock = redissonClient.getLock(lockKey);
 
         try {
-            // Xin khóa phân tán Redisson trên orderId để chống Race Condition với Worker tự động hủy / hết hạn
+            // Xin khóa phân tán Redisson trên orderId để chống Race Condition với Worker tự
+            // động hủy / hết hạn
             boolean isLocked = lock.tryLock(5, 10, TimeUnit.SECONDS);
             if (!isLocked) {
-                throw new AppException(ErrorCode.OPTIMISTIC_LOCK_CONFLICT, "Đơn hàng đang được hệ thống xử lý, vui lòng không thao tác lại");
+                throw new AppException(ErrorCode.OPTIMISTIC_LOCK_CONFLICT,
+                        "Đơn hàng đang được hệ thống xử lý, vui lòng không thao tác lại");
             }
 
             Order order = orderRepository.findById(orderId)
                     .orElseThrow(() -> new AppException(ErrorCode.NOT_FOUND, "Không tìm thấy đơn hàng"));
+            if (!order.getUserId().equals(userId)) {
+                throw new AppException(ErrorCode.FORBIDDEN, "Bạn không có quyền thanh toán đơn hàng này");
+            }
 
             if (order.getStatus() != OrderStatus.PENDING) {
-                throw new AppException(ErrorCode.INVALID_REQUEST, "Đơn hàng không ở trạng thái chờ thanh toán hoặc đã bị hủy/thanh toán trước đó");
+                throw new AppException(ErrorCode.INVALID_REQUEST,
+                        "Đơn hàng không ở trạng thái chờ thanh toán hoặc đã bị hủy/thanh toán trước đó");
             }
 
             if (Instant.now().isAfter(order.getExpiresAt())) {
@@ -58,7 +64,8 @@ public class PaymentService {
             order.setStatus(OrderStatus.PAID);
             orderRepository.save(order);
 
-            // 2. Xóa key giữ chỗ trên Redis (vì đã thanh toán thành công, không sợ timeout nữa)
+            // 2. Xóa key giữ chỗ trên Redis (vì đã thanh toán thành công, không sợ timeout
+            // nữa)
             String orderHoldKey = "order:hold:" + orderId;
             redisTemplate.delete(orderHoldKey);
 
